@@ -146,3 +146,110 @@ def mantel(A, B, n_perm=2000, seed=0):
         p = rng.permutation(len(A)); bp = B[p][:, p][iu][ok]
         cnt += spearmanr(a[ok], bp).correlation >= r
     return dict(rho=round(float(r), 3), p=round((cnt + 1) / (n_perm + 1), 4), pairs=int(ok.sum()))
+
+
+# ---------------------------------------------------------------- controls: is there signal beyond the mean shift and beyond noise?
+# CellGemma's stage-1 text is the residual from the dataset-wide mean shift ("Mean Global prediction"), which is the same
+# for every cell and drug. An empty or random residual means the model adds nothing over that average. Sampling at
+# temperature 0.7 also makes two runs on the same prompt differ, so repeat agreement is the noise floor every
+# between-cell or between-drug difference has to clear.
+def _jac(a, b):
+    return len(a & b) / max(len(a | b), 1)
+
+
+def _boot_ci(x, n_boot=2000, seed=0):
+    x = np.asarray(x, float); rng = np.random.default_rng(seed)
+    if len(x) < 2: return [float("nan"), float("nan")]
+    b = [x[rng.integers(0, len(x), len(x))].mean() for _ in range(n_boot)]
+    return [round(float(v), 3) for v in np.percentile(b, [2.5, 97.5])]
+
+
+def fingerprint_controls(rows, n_boot=2000, seed=0):
+    """rows: dicts with unit, drug, rep and signed (set of '+GENE'/'-GENE'). Needs at least 2 reps per (unit, drug).
+    repeat:       same unit, same drug, different sampling run (noise floor; higher = more reproducible)
+    between_cells: same drug, different units, first run each
+    between_drugs: same unit, different drugs, first run each
+    cell_signal = repeat - between_cells, drug_signal = repeat - between_drugs, each per (unit, drug) with a bootstrap CI.
+    A signal passes when its CI lies above 0: predictions differ more across cells (or drugs) than across reruns."""
+    by = {}
+    for r in rows:
+        by.setdefault((r["unit"], r["drug"]), {})[r["rep"]] = set(r["signed"])
+    units = sorted({u for u, _ in by}); drugs = sorted({d for _, d in by})
+    first = {k: v[min(v)] for k, v in by.items()}
+    sizes = [len(s) for v in by.values() for s in v.values()]
+    rep_j, cell_d, drug_d = {}, [], []
+    for k, v in by.items():
+        reps = sorted(v)
+        if len(reps) >= 2:
+            rep_j[k] = np.mean([_jac(v[a], v[b]) for i, a in enumerate(reps) for b in reps[i + 1:]])
+    for (u, d), rj in rep_j.items():
+        oc = [_jac(first[(u, d)], first[(w, d)]) for w in units if w != u and (w, d) in first]
+        od = [_jac(first[(u, d)], first[(u, e)]) for e in drugs if e != d and (u, e) in first]
+        if oc: cell_d.append(rj - np.mean(oc))
+        if od: drug_d.append(rj - np.mean(od))
+    out = dict(predictions=len(sizes), mean_signed_genes=round(float(np.mean(sizes)), 1) if sizes else 0,
+               empty_share=round(float(np.mean([s == 0 for s in sizes])), 3) if sizes else None,
+               repeat_agreement=round(float(np.mean(list(rep_j.values()))), 3) if rep_j else None)
+    for name, x in (("cell_signal", cell_d), ("drug_signal", drug_d)):
+        ci = _boot_ci(x, n_boot, seed)
+        out[name] = dict(pairs=len(x), mean=round(float(np.mean(x)), 3) if x else None, ci=ci,
+                         passes=bool(len(x) >= 2 and ci[0] > 0))
+    return out
+
+
+# ---------------------------------------------------------------- ground truth: CellGemma against the mean-shift baseline
+# For splits with measured responses (e.g. Tahoe or sci-Plex cell lines held out from training). Deltas are
+# perturbed minus control, gene by gene. The mean-shift baseline predicts the average training delta for everything.
+def signed_to_vector(signed_ranked, genes):
+    """Ranked '+GENE'/'-GENE' list -> vector over `genes`, weight 1/sqrt(rank) with the sign. Unlisted genes = 0."""
+    pos = {g.upper(): i for i, g in enumerate(genes)}; v = np.zeros(len(genes), np.float32)
+    for r, t in enumerate(signed_ranked):
+        if len(t) > 1 and t[0] in "+-" and t[1:].upper() in pos:
+            v[pos[t[1:].upper()]] = (1 if t[0] == "+" else -1) / np.sqrt(r + 1)
+    return v
+
+
+def parse_signed_ranked(text):
+    return [t[0] + t[1:].upper() for t in text.split() if len(t) > 1 and t[0] in "+-"]
+
+
+def mean_shift_baseline(train_deltas):
+    return np.asarray(train_deltas, float).mean(0)
+
+
+def pearson_delta(pred, true):
+    """Row-wise Pearson correlation between predicted and measured deltas."""
+    P, T = np.atleast_2d(np.asarray(pred, float)), np.atleast_2d(np.asarray(true, float))
+    P, T = P - P.mean(1, keepdims=True), T - T.mean(1, keepdims=True)
+    return (P * T).sum(1) / (np.linalg.norm(P, axis=1) * np.linalg.norm(T, axis=1) + 1e-12)
+
+
+def topk_signed_precision(pred, true, k=50):
+    """Share of the k genes with the largest predicted change that are also among the k largest measured changes,
+    moving in the same direction. This is what matters when predictions decide what to test first."""
+    P, T = np.atleast_2d(np.asarray(pred, float)), np.atleast_2d(np.asarray(true, float)); out = []
+    for p, t in zip(P, T):
+        tp, tt = np.argsort(-np.abs(p))[:k], set(np.argsort(-np.abs(t))[:k])
+        out.append(np.mean([(g in tt) and np.sign(p[g]) == np.sign(t[g]) and p[g] != 0 for g in tp]))
+    return np.array(out)
+
+
+def compare_to_baseline(pred, baseline, true, k=50, n_boot=2000, seed=0):
+    """Paired comparison per held-out perturbation. `baseline` is one vector (mean shift) or a matrix like `pred`.
+    The model beats the baseline on a metric only when the bootstrap CI of the paired difference lies above 0."""
+    pred, true = np.atleast_2d(pred), np.atleast_2d(true)
+    base = np.broadcast_to(np.asarray(baseline, float), pred.shape)
+    res = {"perturbations": int(len(pred))}
+    for name, f in (("pearson_delta", pearson_delta), (f"top{k}_signed_precision", lambda a, b: topk_signed_precision(a, b, k))):
+        m, b = f(pred, true), f(base, true); d = m - b; ci = _boot_ci(d, n_boot, seed)
+        res[name] = dict(model=round(float(m.mean()), 3), mean_shift=round(float(b.mean()), 3),
+                         difference=round(float(d.mean()), 3), ci=ci, beats_baseline=bool(ci[0] > 0))
+    return res
+
+
+def drug_ranking_precision(pred_score, true_score, k=10):
+    """Per cell line: of the k drugs ranked highest by the model, how many are among the k strongest measured
+    responders. Rows = cell lines, columns = drugs. Returns the mean and the value a random ranking would get (k/n)."""
+    P, T = np.atleast_2d(pred_score), np.atleast_2d(true_score)
+    hits = [len(set(np.argsort(-p)[:k]) & set(np.argsort(-t)[:k])) / k for p, t in zip(P, T)]
+    return dict(precision_at_k=round(float(np.mean(hits)), 3), random=round(k / P.shape[1], 3), cell_lines=len(hits))

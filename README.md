@@ -24,7 +24,7 @@ Issues and pull requests are welcome: new open datasets, encoders, tests, or can
 - `data/live_results.csv` — optional. If present (header `id,x,y,z,cluster`), the Atlas loads it as "live open-slide results".
 - `vercel.json` — Vercel config. `pipelines/` is excluded from deployment by `.vercelignore`.
 - `pipelines/colab/` — Colab notebooks and `cellgpt_core.py`: stain normalisation, prototypes, gated ABMIL, retrieval, stacking, calibration/conformal, the three new-pattern conditions, and cross-organ known-answer tests.
-- `pipelines/cellgemma/` — CellGPT × CellGemma bridge (google/cellgemma-e4b, Apache 2.0) for cross-tumour similarity in expression space.
+- `pipelines/cellgemma/` — CellGPT × CellGemma bridge (google/cellgemma-e4b, Apache 2.0) for cross-tumour similarity in expression space. Every CellGemma result is checked against the mean-shift baseline (the average response, which is what Google's model card compares to) and against rerun noise; see `fingerprint_controls` and `compare_to_baseline`. `test_bridge_baseline.py` checks these on simulated data.
 
 ## Licence
 Code is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution and for third-party data, which keep their own licences.
