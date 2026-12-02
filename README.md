@@ -2,6 +2,11 @@
 
 Static site for the CellGPT Atlas plus the open-data pipelines behind it.
 
+> **Research use only.** Nothing here is a medical device or a clinical decision tool. Do not use outputs to choose treatment for any patient. The Atlas opens on a simulated reference map, which is labelled as such in the interface.
+
+## Contributing
+Issues and pull requests are welcome: new open datasets, encoders, tests, or cancer types. Use only openly licensed, de-identified data, and cite its source in the notebook. Never commit tokens. Put them in Colab Secrets.
+
 ## Layout
 - `index.html`, `atlas.html` — the Atlas (single-file build). Opens with a clearly labelled simulated reference atlas; real data load from `data/`.
 - `data/wdbc.csv` — Wisconsin Diagnostic Breast Cancer data (UCI, CC BY 4.0), used by the real-data loader.

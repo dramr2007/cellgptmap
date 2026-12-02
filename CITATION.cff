@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "If you use CellGPT Atlas or its pipelines, please cite it as below."
+title: "CellGPT Atlas (cellgptmap.com): open pipelines for cross-organ tumour cell similarity"
+type: software
+authors:
+  - family-names: Ahmed
+    given-names: Amr
+    affiliation: Amro Innovations
+    orcid: "https://orcid.org/0000-0003-3477-236X"
+repository-code: "https://github.com/dramr2007/cellgptmap"
+url: "https://cellgptmap.com"
+date-released: "2026-12-02"
