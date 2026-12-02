@@ -2,6 +2,7 @@ cff-version: 1.2.0
 message: "If you use CellGPT Atlas or its pipelines, please cite it as below."
 title: "CellGPT Atlas (cellgptmap.com): open pipelines for cross-organ tumour cell similarity"
 type: software
+license: Apache-2.0
 authors:
   - family-names: Ahmed
     given-names: Amr

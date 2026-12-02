@@ -1,0 +1,14 @@
+CellGPT Atlas (cellgptmap.com)
+Copyright 2026 Amr Ahmed, Amro Innovations
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The Apache licence covers the source code and site files written for this
+project. Third-party data bundled here keep their own licences and terms:
+  - data/wdbc.csv: Wisconsin Diagnostic Breast Cancer data, UCI Machine
+    Learning Repository, CC BY 4.0.
+  - pipelines/colab/tcga_*.csv: derived from open-access TCGA clinical data
+    (NCI Genomic Data Commons); subject to the GDC data use terms.
+The pipelines download other open datasets at run time (GDC, CPTAC, BreakHis,
+PanNuke, CELLxGENE Census) and models such as google/cellgemma-e4b
+(Apache 2.0); none of these are redistributed here.
