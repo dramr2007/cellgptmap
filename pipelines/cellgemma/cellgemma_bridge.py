@@ -253,3 +253,92 @@ def drug_ranking_precision(pred_score, true_score, k=10):
     P, T = np.atleast_2d(pred_score), np.atleast_2d(true_score)
     hits = [len(set(np.argsort(-p)[:k]) & set(np.argsort(-t)[:k])) / k for p, t in zip(P, T)]
     return dict(precision_at_k=round(float(np.mean(hits)), 3), random=round(k / P.shape[1], 3), cell_lines=len(hits))
+
+
+# ---------------------------------------------------------------- simple comparators, fold-safe (H1-H3)
+# Every comparator is fitted on the training fold only. Each test row is a (cell line, drug) pair; its prediction uses
+# only training rows of the SAME drug, because a delta from one drug says nothing about another.
+from sklearn.linear_model import RidgeCV
+
+
+def _same_drug(drug_train, d):
+    return np.where(np.asarray(drug_train) == d)[0]
+
+
+def perturbation_mean_predict(Y_train_delta, drug_train, drug_test):
+    """Per-drug mean delta over the training cell lines; the global mean shift when the drug is unseen.
+    A summary-statistic baseline in the spirit of the report's Rhaister, not its exact method."""
+    Y = np.asarray(Y_train_delta, np.float32); glob = Y.mean(0)
+    return np.vstack([Y[i].mean(0) if len(i := _same_drug(drug_train, d)) else glob for d in drug_test])
+
+
+def ridge_baseline_predict(X_train_ctrl, Y_train_delta, drug_train, X_test_ctrl, drug_test,
+                           alphas=(1.0, 10.0, 100.0, 1000.0), min_rows=3):
+    """Per drug: ridge regression from a cell line's untreated expression to its delta under that drug.
+    Drugs with fewer than `min_rows` training cell lines fall back to the per-drug mean (or the global mean)."""
+    Xtr, Y, Xte = (np.asarray(a, np.float32) for a in (X_train_ctrl, Y_train_delta, X_test_ctrl))
+    out = perturbation_mean_predict(Y, drug_train, drug_test)
+    for d in sorted(set(drug_test)):
+        tr, te = _same_drug(drug_train, d), _same_drug(drug_test, d)
+        if len(tr) < min_rows: continue
+        sc = StandardScaler().fit(Xtr[tr])
+        m = RidgeCV(alphas=alphas).fit(sc.transform(Xtr[tr]), Y[tr])
+        out[te] = m.predict(sc.transform(Xte[te]))
+    return out.astype(np.float32)
+
+
+def nearest_neighbour_predict(X_train_ctrl, Y_train_delta, drug_train, X_test_ctrl, drug_test,
+                              organs_train=None, organs_test=None):
+    """Copy the delta of the most similar untreated training cell line treated with the same drug. With organs given,
+    neighbours from the test row's own organ are excluded (leave-one-organ-out safe)."""
+    A, B, Y = (np.asarray(a, np.float32) for a in (X_train_ctrl, X_test_ctrl, Y_train_delta))
+    sc = StandardScaler().fit(A); A, B = sc.transform(A), sc.transform(B)
+    A /= np.linalg.norm(A, axis=1, keepdims=True) + 1e-9; B /= np.linalg.norm(B, axis=1, keepdims=True) + 1e-9
+    fallback = perturbation_mean_predict(Y, drug_train, drug_test); out = fallback.copy()
+    for i, d in enumerate(drug_test):
+        ok = _same_drug(drug_train, d)
+        if organs_train is not None:
+            ok = ok[np.asarray(organs_train)[ok] != np.asarray(organs_test)[i]]
+        if len(ok): out[i] = Y[ok[int(np.argmax(A[ok] @ B[i]))]]
+    return out
+
+
+# ---------------------------------------------------------------- statistics that respect dependence
+def cluster_bootstrap_diff(model_scores, base_scores, cluster_ids, n_boot=2000, seed=0):
+    """Paired bootstrap that resamples whole clusters (cell lines or patients). Rows from one cell line are not
+    independent, so resampling rows would give intervals that are too narrow."""
+    diffs = np.asarray(model_scores, float) - np.asarray(base_scores, float)
+    clusters = np.asarray(cluster_ids); by = [diffs[clusters == c] for c in np.unique(clusters)]
+    means = np.array([c.mean() for c in by]); rng = np.random.default_rng(seed)
+    boot = [means[rng.integers(0, len(means), len(means))].mean() for _ in range(n_boot)]
+    lo, hi = np.percentile(boot, [2.5, 97.5])
+    return dict(mean_diff=round(float(means.mean()), 4), ci_95=[round(float(lo), 4), round(float(hi), 4)],
+                n_clusters=int(len(means)), passes=bool(lo > 0.0))
+
+
+def compare_to_baselines(pred, baselines, true, clusters, k=50, n_boot=2000, seed=0):
+    """CellGemma against every simple comparator at once. `baselines`: dict name -> matrix (or one vector).
+    Cluster bootstrap over `clusters` (cell line per row). Better than simple only if it beats ALL of them."""
+    pred, true = np.atleast_2d(pred), np.atleast_2d(true)
+    metrics = {"pearson_delta": pearson_delta, f"top{k}_signed_precision": lambda a, b: topk_signed_precision(a, b, k)}
+    res = {"perturbations": int(len(pred)), "cell_lines": int(len(np.unique(clusters)))}
+    for mname, f in metrics.items():
+        m = f(pred, true); res[mname] = {"model": round(float(m.mean()), 3)}
+        for bname, B_ in baselines.items():
+            b = f(np.broadcast_to(np.asarray(B_, float), pred.shape), true)
+            res[mname][bname] = dict(score=round(float(b.mean()), 3), **cluster_bootstrap_diff(m, b, clusters, n_boot, seed))
+        res[mname]["beats_all"] = all(v["passes"] for kk, v in res[mname].items() if isinstance(v, dict))
+    return res
+
+
+# ---------------------------------------------------------------- negative control for the cross-organ test
+def shuffled_histology_negative_control(X, organ, histology, k=10, n_shuffles=20, seed=42):
+    """Shuffle histology labels across units and rerun the known-answer test. With no real signal it should pass
+    about 2.5% of the time; the control is valid when no more than 10% of shuffles pass."""
+    rng = np.random.default_rng(seed); passes = tried = 0
+    for s in range(n_shuffles):
+        res = cross_organ_histology(X, organ, rng.permutation(np.asarray(histology)), k=k, n_boot=300, seed=seed + s)
+        for v in res.values():
+            if isinstance(v, dict): tried += 1; passes += bool(v["passes"])
+    rate = passes / tried if tried else float("nan")
+    return dict(shuffles=n_shuffles, tests=tried, false_pass_rate=round(rate, 3), control_valid=bool(tried and rate <= 0.10))
